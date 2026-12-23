@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#17102b">
+<link rel="manifest" href="/manifest.json">
+<title>Karaoke Room</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#17102b;color:#f6f2ff;font:16px system-ui,sans-serif}
+main{max-width:520px;margin:auto;padding:16px}
+input,button{font:inherit;border-radius:10px;border:0;padding:12px}
+input{width:100%;background:#2a2045;color:inherit;margin:6px 0}
+button{background:#ff4f9a;color:#17102b;font-weight:700;cursor:pointer}
+button.alt{background:#3a2e5c;color:#f6f2ff}
+.wide{width:100%;margin:6px 0}
+.row{display:flex;gap:8px;align-items:center;margin:8px 0}
+.row span{flex:1;min-width:0}
+.row img{width:64px;border-radius:6px}
+small{color:#b9aed6}
+#code{font-size:28px;letter-spacing:4px}
+#playerBox{aspect-ratio:16/9;background:#000}
+#playerBox iframe{width:100%;height:100%}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<section id="home">
+  <h1>Karaoke Room</h1>
+  <input id="name" placeholder="Your name" maxlength="20">
+  <button class="wide" id="create">Create a room</button>
+  <p><small>or join your friend's room</small></p>
+  <input id="joinCode" placeholder="Room code" maxlength="5" autocapitalize="characters">
+  <button class="wide alt" id="join">Join</button>
+</section>
+
+<section id="room" hidden>
+  <div class="row"><span><small>Room code</small><div id="code"></div></span>
+    <button class="alt" id="invite">Invite</button><button class="alt" id="leave">Leave</button></div>
+  <div id="people"></div>
+  <h3 id="now"></h3>
+  <label><input type="checkbox" id="showVideo" style="width:auto"> Play the video on this phone</label>
+  <div id="playerWrap" hidden><div id="playerBox"><div id="player"></div></div></div>
+  <button class="wide alt" id="skip" hidden>Next song</button>
+  <h3>Add a song</h3>
+  <input id="q" placeholder="Song name, or paste a YouTube link" enterkeyhint="search">
+  <button class="wide" id="find">Search / Add</button>
+  <div id="results"></div>
+  <h3>Up next</h3>
+  <div id="queue"></div>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let me = null, state = null, stateAt = 0, events, player, ready = false, loadedKey = null;
+
+const store = {
+  get() { try { return JSON.parse(sessionStorage.getItem('karaoke')); } catch { return null; } },
+  set(v) { try { sessionStorage.setItem('karaoke', JSON.stringify(v)); } catch {} }
+};
+async function api(path, body) {
+  const r = await fetch(path, body && { method: 'POST', body: JSON.stringify(body) });
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || 'Something went wrong');
+  return data;
+}
+const act = (type, extra) => api('/api/action', { ...me, type, ...extra }).catch(e => alert(e.message));
+
+// Build elements with textContent so names and titles are never run as HTML
+function el(tag, text, cls) {
+  const n = document.createElement(tag);
+  if (text) n.textContent = text;
+  if (cls) n.className = cls;
+  return n;
+}
+function songRow(title, sub, btnText, onClick, thumb) {
+  const row = el('div', '', 'row'), info = el('span', title), b = el('button', btnText, 'alt');
+  if (sub) info.append(el('br'), el('small', sub));
+  if (thumb) { const i = el('img'); i.src = thumb; i.alt = ''; row.append(i); }
+  b.onclick = onClick;
+  row.append(info, b);
+  return row;
+}
+
+function enter(session) {
+  me = session; store.set(me);
+  $('home').hidden = true; $('room').hidden = false; $('code').textContent = me.code;
+  events = new EventSource(`/api/events?code=${me.code}&id=${me.id}`);
+  events.onmessage = e => {
+    const first = !state;
+    state = JSON.parse(e.data); stateAt = Date.now();
+    if (first) $('showVideo').checked = state.isHost;
+    render();
+  };
+  events.onerror = () => { if (events.readyState === EventSource.CLOSED) reset('That room has closed.'); };
+}
+function reset(message) {
+  store.set(null); events?.close();
+  if (message) alert(message);
+  location.href = '/';
+}
+
+function render() {
+  $('people').textContent = `${state.people.length}/5: ` +
+    state.people.map(p => p.name + (p.host ? ' (host)' : '') + (p.online ? '' : ' (away)')).join(', ');
+  const c = state.current;
+  $('now').textContent = c ? `Now: ${c.title} (${c.singer} sings)` : 'Add a song to start';
+  $('skip').hidden = !c;
+  $('queue').replaceChildren(...state.queue.map(s =>
+    songRow(s.title, s.singer, 'Remove', () => act('remove', { key: s.key }))));
+  updatePlayer();
+}
+
+function expectedTime() {
+  const since = state.age + (Date.now() - stateAt) / 1000;
+  return state.position + (state.paused ? 0 : since);
+}
+function updatePlayer() {
+  const c = state?.current, show = $('showVideo').checked && !!c;
+  $('playerWrap').hidden = !show;
+  if (!show) { if (ready) player.stopVideo(); loadedKey = null; return; }
+  if (!ready) return;
+  if (loadedKey !== c.key) {
+    loadedKey = c.key;
+    player.loadVideoById(c.videoId, state.isHost ? 0 : expectedTime());
+  } else if (!state.isHost) follow();
+}
+function follow() {
+  const s = player.getPlayerState();
+  if (state.paused) { if (s === 1) player.pauseVideo(); return; }
+  if (s === 2) player.playVideo();
+  if (s === 1 && Math.abs(player.getCurrentTime() - expectedTime()) > 2) player.seekTo(expectedTime(), true);
+}
+
+window.onYouTubeIframeAPIReady = () => {
+  player = new YT.Player('player', {
+    playerVars: { playsinline: 1, rel: 0 },
+    events: {
+      onReady: () => { ready = true; if (state) updatePlayer(); },
+      onStateChange: e => { if (e.data === 0 && state.isHost) act('next', { key: loadedKey }); },
+      onError: () => {
+        alert('This video cannot play inside apps. Pick another version of the song.');
+        if (state.isHost) act('next', { key: loadedKey });
+      }
+    }
+  });
+};
+// The host's player sets the timing that other phones follow
+setInterval(() => {
+  if (!state?.isHost || !ready || !loadedKey || !$('showVideo').checked) return;
+  const s = player.getPlayerState();
+  if (s === 1 || s === 2) act('sync', { key: loadedKey, position: player.getCurrentTime(), paused: s === 2 });
+}, 3000);
+
+function videoIdFrom(text) {
+  const m = text.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|embed\/|live\/))([\w-]{11})/);
+  return m && m[1];
+}
+async function find() {
+  const q = $('q').value.trim();
+  if (!q) return;
+  const videoId = videoIdFrom(q);
+  if (videoId) { await act('add', { videoId }); $('q').value = ''; return; }
+  try {
+    const { results } = await api(`/api/search?code=${me.code}&id=${me.id}&q=${encodeURIComponent(q)}`);
+    $('results').replaceChildren(...results.map(v => songRow(v.title, '', 'Add', () => {
+      act('add', { videoId: v.videoId, title: v.title });
+      $('results').replaceChildren(); $('q').value = '';
+    }, v.thumb)));
+  } catch (e) { alert(e.message); }
+}
+
+async function start(path) {
+  const name = $('name').value.trim();
+  if (!name) return alert('Type your name first');
+  try { enter(await api(path, { name, code: $('joinCode').value })); }
+  catch (e) { alert(e.message); }
+}
+$('create').onclick = () => start('/api/create');
+$('join').onclick = () => start('/api/join');
+$('find').onclick = find;
+$('q').onkeydown = e => { if (e.key === 'Enter') find(); };
+$('skip').onclick = () => act('next', { key: state.current.key });
+$('leave').onclick = async () => { events.close(); await act('leave'); reset(); };
+$('showVideo').onchange = updatePlayer;
+$('invite').onclick = () => {
+  const link = `${location.origin}/?code=${me.code}`;
+  if (navigator.share) navigator.share({ text: `Join my karaoke room: ${me.code}`, url: link }).catch(() => {});
+  else prompt('Send this link to your friends', link);
+};
+
+$('joinCode').value = new URLSearchParams(location.search).get('code') || '';
+const saved = store.get();
+if (saved) enter(saved);
+</script>
+<script src="https://www.youtube.com/iframe_api"></script>
+</body>
+</html>
